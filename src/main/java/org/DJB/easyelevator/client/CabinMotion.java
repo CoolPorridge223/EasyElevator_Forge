@@ -71,6 +71,8 @@ public final class CabinMotion {
          * {@code previousY} = 上一刻提交的物理高度（格），与 {@code physicalY} 组成渲染插值的两端；
          * {@code physicalY} = 当前已提交的物理高度（格），承托、碰撞与渲染位移都以它为准。 */
         double targetY, previousY, physicalY;
+        // 仅保留紧邻上一刻发包前实测的站立高度。离厢、跳起、漏刻后不能复用。
+        double lastSupportedY = Double.NaN;
         /** 首帧构造：三个高度都从实体当下位置起步，避免刚建立轨迹就把轿厢拉向 0。 */
         Track(double y) { targetY = previousY = physicalY = y; }
     }
@@ -130,31 +132,44 @@ public final class CabinMotion {
             // 样本够新（链路没断，绝不外推）、玩家存活且确实在厢内、位移未超瞬移阈值，三者缺一不可；
             // 位移超阈值说明是传送/归位而不是平台运动，此时把乘客一起拽走会把人甩出轿厢。
             // tickCabin == null 保证本刻只认第一辆轿厢，避免重叠判定重复平移玩家。
-            boolean riding = tickCabin == null && fresh && player.isAlive() && cabin.containsPassenger(player)
+            // 先按上一帧地板判定，再平移。若先移动地板，一次重力步就可能让人掉出乘客范围。
+            boolean candidate = tickCabin == null && fresh && player.isAlive()
                     && Math.abs(dy) <= ElevatorParameters.MOTION_SNAP_DISTANCE;
+            // 原版传送包可能已把玩家放到本帧地板上。只识别与平台位移精确一致的外部校正，
+            // 普通走动和跳跃仍使用原版算出的相对高度。在下降时也不能再抬回上一帧地板。
+            boolean alreadyCarried = candidate && Math.abs(dy) > 1.0e-7
+                    && Math.abs(player.getY() - (track.lastSupportedY + dy)) <= 1.0e-7;
+            track.lastSupportedY = Double.NaN;
+            if (candidate && !alreadyCarried) cabin.liftRiderToSupport(player);
+            boolean riding = candidate && !alreadyCarried && cabin.containsPassenger(player);
             // 无论是否托举乘客都必须提交位置：轿厢本体要跟住服务端样本，否则下一帧的 dy 会把这点误差累积进去。
             cabin.setPos(cabin.getX(), track.targetY, cabin.getZ());
             track.physicalY = track.targetY;
-            if (riding) {
+            if (riding || (alreadyCarried && cabin.supportsPassenger(player))) {
                 tickCabin = cabin;
                 tickFrame = track.doServerTick;
-                AbstractCabinEntity.carryPassenger(player, dy);
+                if (!alreadyCarried && dy != 0) AbstractCabinEntity.carryPassenger(player, dy);
+                cabin.liftRiderToSupport(player);
             }
         }
     }
 
-    /**
-     * 原版发送移动包时的落点：本刻随厢且发的确实是移动包时，改发携带样本编号的 {@link RiderMove}，
-     * 否则原样交给原版连接处理器。
-     *
-     * <p>为什么要包一层：服务端需要知道"这个坐标是相对于哪个轿厢样本算出来的"才能做权威换算
-     * （见 {@code logic/RiderMotionHistory}），而原版移动包没有这个字段。
-     *
-     * <p>副作用：可能不发原版移动包（被自定义包取代）。<b>绝不重复发送</b>，也不会额外触发传送。
-     *
-     * @param handler 原版客户端连接处理器，转发与自定义包的发送都走它
-     * @param packet 原版此刻决定发送的包
-     */
+    /** 发包前按本刻物理位置复核。未启动过的静止轿厢没有轨迹，也必须能站稳。 */
+    public static void liftRidersToSupport(LocalPlayer player) {
+        if (tickCabin != null && !tickCabin.isRemoved()) {
+            tickCabin.liftRiderToSupport(player);
+            Track track = TRACKS.get(tickCabin);
+            if (track != null && tickCabin.supportsPassenger(player)) track.lastSupportedY = player.getY();
+            return;
+        }
+        if (!player.isAlive() || player.isSpectator() || player.isPassenger()) return;
+        for (var cabin : player.level().getEntitiesOfClass(AbstractCabinEntity.class,
+                player.getBoundingBox(), c -> !c.isRemoved())) {
+            if (cabin.liftRiderToSupport(player)) break;
+        }
+    }
+
+    /** 只替换有有效轿厢样本的移动包，其余原样发送。 */
     public static void sendMovement(ClientPacketListener handler, Packet<?> packet) {
         if (tickCabin != null && packet instanceof ServerboundMovePlayerPacket move
                 && ForgeClientNetwork.canSend(RiderMove.ID)) {

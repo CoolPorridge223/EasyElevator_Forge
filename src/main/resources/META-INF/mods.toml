@@ -7,6 +7,9 @@ version="${version}"
 displayName="EasyElevator"
 authors="DJB"
 description="Four elevator variants with floor dispatch, cargo and custom arrival sounds."
+# Radium 读取 Lithium 兼容选项。保留世界的实体碰撞入口，避免跳过空心轿厢。
+"lithium:options" = { "mixin.entity.collisions.movement" = false, "mixin.entity.collisions.intersection" = false }
+
 [[dependencies.easyelevator]]
 modId="forge"
 mandatory=true

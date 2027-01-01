@@ -481,7 +481,10 @@ public abstract class AbstractCabinEntity extends Entity {
      * 玩家横向就已经在内缘之外（门槛在本地 Z=1.3..1.5 格），因此不会被误判成厢内或井道内的人。
      */
     private boolean insideFootprint(Entity e) {
-        AABB b = e.getBoundingBox();
+        return insideFootprint(e.getBoundingBox());
+    }
+
+    private boolean insideFootprint(AABB b) {
         return b.minX >= getX()-1.31 && b.maxX <= getX()+1.31 && b.minZ >= getZ()-1.31 && b.maxZ <= getZ()+1.31;
     }
 
@@ -514,10 +517,76 @@ public abstract class AbstractCabinEntity extends Entity {
         return containsPassenger(e) && Math.abs(e.getY() - getY() - .2) < .025;
     }
 
-    /** Translate the platform frame without teleport acknowledgements or changing input velocity. */
+    // 一次正常重力步约 0.0784 格，修复范围须小于相邻货箱顶面的高度差（0.4 格）。
+    private static final double MAX_SUPPORT_SINK = .12;
+    private static final double CONTACT_EPSILON = 1.0e-7;
+
+    /** 只考虑脚下的地板与已有货箱。墙、门、顶板以及脚印外的箱子都不是站立面。 */
+    private double supportBelow(AABB feet, double limit) {
+        double floor = getY() + .2;
+        if (floor > limit || !insideFootprint(feet)) return Double.NaN;
+        if (this instanceof PowerfulCabinEntity cargo) {
+            for (int i = 0; i < cargo.cargoCrates(); i++) {
+                AABB crate = cargo.cargoBox(i);
+                if (crate.maxY > floor && crate.maxY <= limit
+                        && feet.maxX > crate.minX && feet.minX < crate.maxX
+                        && feet.maxZ > crate.minZ && feet.minZ < crate.maxZ) floor = crate.maxY;
+            }
+        }
+        return floor;
+    }
+
+    /** 优化模组跳过实体碰撞时，仍让原版 move 自己处理着地、摩擦和速度。只缩短向下的位移。 */
+    public double clipDescent(Entity e, double dy) {
+        if (dy >= 0 || !containsPassenger(e)) return dy;
+        double surface = supportBelow(e.getBoundingBox(), e.getY() + CONTACT_EPSILON);
+        if (surface > e.getY() + dy) return Math.min(0, surface - e.getY());
+        return dy;
+    }
+
+    /** 先把相对移动换算到本刻，再以目标脚印核对支撑面。跳跃、走下箱子和离厢均保留原始高度。 */
+    public double supportedY(Entity e, double x, double y, double z) {
+        AABB feet = e.getBoundingBox();
+        if (x != e.getX() || z != e.getZ()) feet = feet.move(x - e.getX(), 0, z - e.getZ());
+        double surface = supportBelow(feet, y + MAX_SUPPORT_SINK);
+        return surface >= y - CONTACT_EPSILON ? surface : y;
+    }
+
+    /** 仅恢复轻微陷入的乘客。同步着地状态和向下速度，避免下一刻以空中摩擦继续累积重力。 */
+    public boolean liftRiderToSupport(Entity e) {
+        if (!e.isAlive() || !containsRiderLoosely(e) || awaitingTeleport(e)) return false;
+        double surface = supportedY(e, e.getX(), e.getY(), e.getZ());
+        if (surface <= e.getY()) return false;
+        double correction = surface - e.getY();
+        carryPassenger(e, correction);
+        // 仅有舍入误差时，保持原版用于下一刻检测落地的微小向下速度。
+        if (correction <= CONTACT_EPSILON) return true;
+        var velocity = e.getDeltaMovement();
+        if (velocity.y <= 0) {
+            if (velocity.y < 0) e.setDeltaMovement(velocity.multiply(1, 0, 1));
+            e.setOnGround(true);
+        }
+        return true;
+    }
+
+    /** 仅供修复一次重力步的下沉使用，不能据此获得选站、随厢或免检权限。 */
+    public boolean containsRiderLoosely(Entity e) {
+        return !e.isSpectator() && !e.isPassenger() && insideFootprint(e)
+                && e.getY() >= getY() + .2 - MAX_SUPPORT_SINK && e.getY() < getY() + 2.7;
+    }
+
+    private static PlatformMovement movement(Entity rider) {
+        return rider instanceof ServerPlayer p && p.connection instanceof PlatformMovement pm ? pm : null;
+    }
+
+    private static boolean awaitingTeleport(Entity rider) {
+        PlatformMovement connection = movement(rider);
+        return connection != null && !connection.easyelevator$canCarry();
+    }
+
+    /** 平移乘客及原版移动校验基准。传送确认前不能改写位置。 */
     public static void carryPassenger(Entity rider, double dy) {
-        PlatformMovement connection = rider instanceof ServerPlayer p && p.connection != null
-                ? (PlatformMovement) p.connection : null;
+        PlatformMovement connection = movement(rider);
         if (connection != null && !connection.easyelevator$canCarry()) return;
         rider.setPos(rider.getX(), rider.getY() + dy, rider.getZ());
         if (connection != null) connection.easyelevator$carried(dy);
@@ -527,8 +596,10 @@ public abstract class AbstractCabinEntity extends Entity {
     /** Maintain persistence separately from normal walking. Only loaded/offline riders may be recovered. */
     private boolean tickPassengers() {
         Set<UUID> inside = new HashSet<>();
-        for (Entity e : level().getEntities(this, getBoundingBox(), this::containsPassenger)) {
-            if (e instanceof Player p) {
+        for (Entity e : level().getEntities(this, getBoundingBox(), e -> e instanceof Player)) {
+            // 先在旧地板上恢复轻微下沉，再建名册、计算载重并扫描障碍，三处使用相同的严格判据。
+            liftRiderToSupport(e);
+            if (e instanceof Player p && containsPassenger(p)) {
                 inside.add(p.getUUID());
                 recoveringPassengers.remove(p.getUUID());
                 passengers.put(p.getUUID(), p.position().subtract(position()));
@@ -554,10 +625,6 @@ public abstract class AbstractCabinEntity extends Entity {
                 passengers.remove(uuid);
                 recoveringPassengers.remove(uuid);
             }
-        }
-        for (UUID uuid : inside) {
-            if (level().getPlayerByUUID(uuid) instanceof ServerPlayer p && p.connection != null
-                    && !((PlatformMovement) p.connection).easyelevator$canCarry()) return true;
         }
         if (passengers.keySet().stream().allMatch(inside::contains)) {
             passengerWaitTicks = 0;
@@ -813,6 +880,7 @@ public abstract class AbstractCabinEntity extends Entity {
         // 数的是"这一刻站在厢内的玩家"（containsPassenger），与上面维护的乘客名册不是一回事：
         // 名册保留掉线的人，超载只看此刻车里的人。
         List<Entity> riders = level().getEntities(AbstractCabinEntity.this, getBoundingBox(), AbstractCabinEntity.this::containsPassenger);
+        final boolean teleportPending = riders.stream().anyMatch(AbstractCabinEntity::awaitingTeleport);
         int ridersInCabin = 0;
         for (Entity e : riders)
             if (e instanceof Player) ridersInCabin++;
@@ -835,6 +903,9 @@ public abstract class AbstractCabinEntity extends Entity {
                 return LandingDoorBlock.isRoot(s) && LandingDoorBlock.complete(level(),p)
                         && LandingDoorBlock.railPos(s, p).equals(new BlockPos(railX, stop.y(), railZ)); // 门必须仍属于本线路且高度一致：防止同高度被换成别的轨道/朝向的门后误停
             }
+            @Override
+            public boolean awaitingTeleport() { return teleportPending; }
+
             /**
              * 从 from 移动到 to 是否被允许：断轨、朝向改变、目标失效、井道有方块或实体障碍都返回 false。
              *
@@ -959,7 +1030,11 @@ public abstract class AbstractCabinEntity extends Entity {
             setPos(getX(), nextY, getZ());
 
             // Include the final arrival step even when the controller already switched to OPENING.
-            for (Entity rider : riders) carryPassenger(rider, dy);
+            for (Entity rider : riders) {
+                carryPassenger(rider, dy);
+                // 两次浮点加法的顺序可能相差一个 ULP，下一次碰撞前消除负误差。
+                liftRiderToSupport(rider);
+            }
         }
         motionHistory.record(level().getGameTime(), getY());
         entityData.set(PHASE, controller.phase().ordinal()); entityData.set(DOOR, controller.door()); // 写回同步字段：客户端据此渲染局部 Phase 表现（门动画、载客指示）

@@ -52,6 +52,12 @@ public abstract class ClientPlayerEntityMixin {
         CabinMotion.beginPlayerTick((LocalPlayer) (Object) this);
     }
 
+    /** 在原版读取坐标、着地标志之前完成最后一次支撑校正。 */
+    @Inject(method = "sendPosition", at = @At("HEAD"))
+    private void easyelevator$liftRiderToSupport(CallbackInfo ci) {
+        CabinMotion.liftRidersToSupport((LocalPlayer) (Object) this);
+    }
+
     /**
      * 接管 {@code send} 这一个调用点：随厢时改发 {@link org.DJB.easyelevator.network.RiderMove}，
      * 否则原样转发给原版连接处理器。

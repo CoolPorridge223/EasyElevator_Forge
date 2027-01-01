@@ -20,7 +20,14 @@ minecraft {
     }
 }
 mixin { add sourceSets.main, 'easyelevator.refmap.json'; config 'easyelevator.mixins.json'; config 'easyelevator.client.mixins.json' }
-repositories { maven { url = 'https://repo.spongepowered.org/repository/maven-public/'; content { includeGroup 'org.spongepowered' } } }
+repositories {
+    // Forge 的 1.1.7 主包仍在，旧版 api 分类包由 NeoForge 存档提供。
+    maven {
+        url = 'https://maven.neoforged.net/releases/'
+        content { includeVersion 'net.minecraftforge', 'mergetool', '1.1.7' }
+        metadataSources { mavenPom(); ignoreGradleMetadataRedirection() }
+    }
+ maven { url = 'https://repo.spongepowered.org/repository/maven-public/'; content { includeGroup 'org.spongepowered' } } }
 dependencies {
     minecraft "net.minecraftforge:forge:${minecraft_version}-${forge_version}"
     annotationProcessor 'org.spongepowered:mixin:0.8.5:processor'
